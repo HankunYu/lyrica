@@ -94,10 +94,15 @@ Adjust or set lyrics time offset.
 
 ## Playback Control
 
-Control the music player via MPRIS. All control endpoints return:
+Control the music player via MPRIS. Every control endpoint waits for the
+player's answer and reports the real outcome:
 
 ```json
-{ "ok": true, "message": "PlayPause sent" }
+{ "ok": true, "message": "PlayPause done" }
+```
+
+```json
+{ "ok": false, "message": "PlayPause failed: No player connected" }
 ```
 
 ### `POST /api/player/play-pause`

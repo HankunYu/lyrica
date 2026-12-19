@@ -42,6 +42,25 @@ pub enum PlayerEvent {
     PlayerQuit,
 }
 
+/// A playback control request for a player backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerCommand {
+    /// Toggle play/pause.
+    PlayPause,
+    /// Start playback.
+    Play,
+    /// Pause playback.
+    Pause,
+    /// Stop playback.
+    Stop,
+    /// Skip to the next track.
+    Next,
+    /// Skip to the previous track.
+    Previous,
+    /// Seek to an absolute position.
+    SeekTo(Duration),
+}
+
 /// Trait for player backends to implement.
 #[async_trait::async_trait]
 pub trait PlayerBackend: Send + Sync {
@@ -76,4 +95,17 @@ pub trait PlayerBackend: Send + Sync {
 
     /// Seek to an absolute position.
     async fn seek_to(&self, position: Duration) -> anyhow::Result<()>;
+
+    /// Run a playback control request.
+    async fn execute(&self, command: PlayerCommand) -> anyhow::Result<()> {
+        match command {
+            PlayerCommand::PlayPause => self.play_pause().await,
+            PlayerCommand::Play => self.play().await,
+            PlayerCommand::Pause => self.pause().await,
+            PlayerCommand::Stop => self.stop().await,
+            PlayerCommand::Next => self.next().await,
+            PlayerCommand::Previous => self.previous().await,
+            PlayerCommand::SeekTo(position) => self.seek_to(position).await,
+        }
+    }
 }

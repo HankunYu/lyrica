@@ -1,9 +1,10 @@
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::future::Future;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 use zbus::Connection;
 use zbus::zvariant::OwnedValue;
@@ -12,16 +13,19 @@ use lyrica_core::player::{
     PlaybackStatus, PlayerBackend, PlayerEvent, PlayerState, Track,
 };
 
+/// How long a control call waits for the player's reply.
+const CALL_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// MPRIS2 D-Bus player backend with automatic player discovery and reconnection.
 pub struct MprisPlayer {
     connection: Connection,
     preferred_player: String,
     /// When true and `preferred_player` is set, never fall back to another player.
     strict: bool,
-    current_player: Option<String>,
-    last_known_position: Duration,
-    last_position_time: Instant,
-    current_status: PlaybackStatus,
+    /// Bus name of the player being monitored, `None` while there is none.
+    /// Written only by the discovery loop started in `subscribe`; every other
+    /// path reads it, so events and control calls always agree on the player.
+    current_player: watch::Sender<Option<String>>,
 }
 
 impl MprisPlayer {
@@ -29,70 +33,21 @@ impl MprisPlayer {
         let connection = Connection::session()
             .await
             .context("Failed to connect to D-Bus session bus")?;
+        let (current_player, _) = watch::channel(None);
 
-        let mut player = Self {
+        Ok(Self {
             connection,
             preferred_player: preferred_player.to_string(),
             strict,
-            current_player: None,
-            last_known_position: Duration::ZERO,
-            last_position_time: Instant::now(),
-            current_status: PlaybackStatus::Stopped,
-        };
-
-        player.discover_player().await?;
-        Ok(player)
+            current_player,
+        })
     }
 
-    async fn discover_player(&mut self) -> Result<()> {
-        let proxy = zbus::fdo::DBusProxy::new(&self.connection).await?;
-        let names = proxy.list_names().await?;
-
-        let mpris_names: Vec<String> = names
-            .iter()
-            .filter(|n| n.as_str().starts_with("org.mpris.MediaPlayer2."))
-            .map(|n| n.to_string())
-            .collect();
-
-        if mpris_names.is_empty() {
-            info!("No MPRIS players found, will wait for one to appear...");
-            self.current_player = None;
-            return Ok(());
-        }
-
-        let matched = if !self.preferred_player.is_empty() {
-            mpris_names
-                .iter()
-                .find(|n| n.to_lowercase().contains(&self.preferred_player.to_lowercase()))
-                .cloned()
-        } else {
-            None
+    /// Proxy for the connected player, or `None` while there is none.
+    async fn connected_proxy(&self) -> Result<Option<zbus::Proxy<'static>>> {
+        let Some(bus_name) = self.current_player.borrow().clone() else {
+            return Ok(None);
         };
-
-        let selected = match matched {
-            Some(name) => Some(name),
-            None if self.strict && !self.preferred_player.is_empty() => {
-                info!(
-                    preferred = %self.preferred_player,
-                    "Preferred player not present (strict mode), waiting"
-                );
-                None
-            }
-            None => Some(mpris_names[0].clone()),
-        };
-
-        if let Some(ref name) = selected {
-            info!(player = %name, "Selected MPRIS player");
-        }
-        self.current_player = selected;
-        Ok(())
-    }
-
-    async fn make_proxy(&self) -> Result<zbus::Proxy<'_>> {
-        let bus_name = self
-            .current_player
-            .as_deref()
-            .context("No player selected")?;
 
         let proxy = zbus::Proxy::new(
             &self.connection,
@@ -102,17 +57,27 @@ impl MprisPlayer {
         )
         .await?;
 
-        Ok(proxy)
+        Ok(Some(proxy))
     }
-}
 
-impl MprisPlayer {
+    async fn make_proxy(&self) -> Result<zbus::Proxy<'static>> {
+        self.connected_proxy().await?.context("No player connected")
+    }
+
     /// Call a simple MPRIS method (no arguments) on the current player.
     async fn call_player_method(&self, method: &str) -> Result<()> {
         let proxy = self.make_proxy().await?;
-        proxy.call_noreply(method, &()).await?;
-        Ok(())
+        await_reply(proxy.call_method(method, &())).await
     }
+}
+
+/// Wait for the player to answer a control call, so that a player that is
+/// gone or rejects the call is reported instead of passing silently.
+async fn await_reply<T>(call: impl Future<Output = zbus::Result<T>>) -> Result<()> {
+    tokio::time::timeout(CALL_TIMEOUT, call)
+        .await
+        .context("Player did not reply in time")??;
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -122,33 +87,32 @@ impl PlayerBackend for MprisPlayer {
         let connection = self.connection.clone();
         let preferred = self.preferred_player.clone();
         let strict = self.strict;
+        let current_player = self.current_player.clone();
 
         tokio::spawn(async move {
-            run_resilient_loop(connection, preferred, strict, tx).await;
+            run_resilient_loop(connection, preferred, strict, current_player, tx).await;
         });
 
         Ok(rx)
     }
 
     async fn current_state(&self) -> Result<PlayerState> {
-        if self.current_player.is_none() {
+        let Some(proxy) = self.connected_proxy().await? else {
             return Ok(PlayerState {
                 status: PlaybackStatus::Stopped,
                 position: Duration::ZERO,
                 track: None,
                 player_name: String::new(),
             });
-        }
+        };
 
-        let proxy = self.make_proxy().await?;
         let track = read_track(&proxy).await?;
         let status = read_status(&proxy).await;
         let position = read_position(&proxy).await;
 
-        let player_name = self
-            .current_player
-            .as_deref()
-            .unwrap_or("")
+        let player_name = proxy
+            .destination()
+            .as_str()
             .trim_start_matches("org.mpris.MediaPlayer2.")
             .to_string();
 
@@ -161,12 +125,8 @@ impl PlayerBackend for MprisPlayer {
     }
 
     async fn position(&self) -> Result<Duration> {
-        if self.current_status == PlaybackStatus::Playing {
-            let elapsed = self.last_position_time.elapsed();
-            Ok(self.last_known_position + elapsed)
-        } else {
-            Ok(self.last_known_position)
-        }
+        let proxy = self.make_proxy().await?;
+        Ok(read_position(&proxy).await)
     }
 
     async fn play_pause(&self) -> Result<()> {
@@ -207,8 +167,7 @@ impl PlayerBackend for MprisPlayer {
                     .unwrap()
             });
         let pos_us = position.as_micros() as i64;
-        proxy.call_noreply("SetPosition", &(track_path, pos_us)).await?;
-        Ok(())
+        await_reply(proxy.call_method("SetPosition", &(track_path, pos_us))).await
     }
 }
 
@@ -248,6 +207,7 @@ async fn run_resilient_loop(
     connection: Connection,
     preferred: String,
     strict: bool,
+    current_player: watch::Sender<Option<String>>,
     tx: mpsc::Sender<PlayerEvent>,
 ) {
     loop {
@@ -261,6 +221,7 @@ async fn run_resilient_loop(
         };
 
         info!(player = %bus_name, "Connected to MPRIS player");
+        current_player.send_replace(Some(bus_name.clone()));
 
         // Monitor this player until it disconnects or errors.
         match run_event_loop(&connection, &bus_name, &tx).await {
@@ -273,6 +234,7 @@ async fn run_resilient_loop(
         }
 
         // Notify scheduler that the player is gone.
+        current_player.send_replace(None);
         let _ = tx.send(PlayerEvent::PlayerQuit).await;
 
         // Brief pause before searching for a new player.
@@ -298,13 +260,13 @@ async fn run_event_loop(
     let mut signal_stream = proxy.receive_all_signals().await?;
 
     let mut last_track_id = String::new();
+    let mut last_status = PlaybackStatus::Stopped;
     let mut consecutive_errors = 0u32;
 
-    // Read initial state for tracking (don't emit events — scheduler already has initial state).
-    if let Ok(Some(track)) = read_track(&proxy).await {
-        last_track_id = track.id.clone();
-    }
-    let mut last_status = read_status(&proxy).await;
+    // Report the state of the newly connected player: the scheduler knows
+    // nothing about it yet. Position goes last, a track change resets it.
+    check_state_changes(&proxy, tx, &mut last_track_id, &mut last_status).await?;
+    let _ = tx.send(PlayerEvent::Seeked(read_position(&proxy).await)).await;
 
     let mut interval = tokio::time::interval(Duration::from_secs(1));
 

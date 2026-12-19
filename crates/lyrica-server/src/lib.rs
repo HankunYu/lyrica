@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use axum::extract::State;
@@ -6,12 +7,12 @@ use axum::response::Json;
 use axum::routing::{get, post};
 use axum::Router;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tracing::info;
 
 use lyrica_core::display::{DisplayBackend, DisplayState, SchedulerCommand};
 use lyrica_core::lyrics::Lyrics;
-use lyrica_core::player::PlaybackStatus;
+use lyrica_core::player::{PlaybackStatus, PlayerCommand};
 use lyrica_core::provider::SearchRequest;
 use lyrica_provider::ProviderGroup;
 
@@ -413,55 +414,56 @@ async fn post_offset(
 
 // --- Playback control handlers ---
 
-async fn send_player_cmd(
-    state: &AppState,
-    cmd: SchedulerCommand,
-    label: &str,
-) -> Json<CommandResponse> {
-    match state.cmd_tx.send(cmd).await {
-        Ok(()) => Json(CommandResponse {
-            ok: true,
-            message: format!("{} sent", label),
-        }),
-        Err(e) => Json(CommandResponse {
+/// Upper bound on how long a control request waits for the scheduler's answer.
+const PLAYER_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Run a player command through the scheduler and report its real outcome.
+async fn run_player_command(state: &AppState, command: PlayerCommand) -> Json<CommandResponse> {
+    let (reply, outcome) = oneshot::channel();
+    if let Err(e) = state.cmd_tx.send(SchedulerCommand::Player { command, reply }).await {
+        return Json(CommandResponse {
             ok: false,
             message: format!("Failed: {}", e),
-        }),
+        });
     }
+
+    let (ok, message) = match tokio::time::timeout(PLAYER_COMMAND_TIMEOUT, outcome).await {
+        Ok(Ok(Ok(()))) => (true, format!("{:?} done", command)),
+        Ok(Ok(Err(e))) => (false, format!("{:?} failed: {:#}", command, e)),
+        Ok(Err(_)) => (false, format!("{:?} failed: scheduler dropped the request", command)),
+        Err(_) => (false, format!("{:?} failed: no answer from the scheduler", command)),
+    };
+    Json(CommandResponse { ok, message })
 }
 
 async fn post_play_pause(State(state): State<Arc<AppState>>) -> Json<CommandResponse> {
-    send_player_cmd(&state, SchedulerCommand::PlayPause, "PlayPause").await
+    run_player_command(&state, PlayerCommand::PlayPause).await
 }
 
 async fn post_play(State(state): State<Arc<AppState>>) -> Json<CommandResponse> {
-    send_player_cmd(&state, SchedulerCommand::Play, "Play").await
+    run_player_command(&state, PlayerCommand::Play).await
 }
 
 async fn post_pause(State(state): State<Arc<AppState>>) -> Json<CommandResponse> {
-    send_player_cmd(&state, SchedulerCommand::Pause, "Pause").await
+    run_player_command(&state, PlayerCommand::Pause).await
 }
 
 async fn post_stop(State(state): State<Arc<AppState>>) -> Json<CommandResponse> {
-    send_player_cmd(&state, SchedulerCommand::Stop, "Stop").await
+    run_player_command(&state, PlayerCommand::Stop).await
 }
 
 async fn post_next(State(state): State<Arc<AppState>>) -> Json<CommandResponse> {
-    send_player_cmd(&state, SchedulerCommand::Next, "Next").await
+    run_player_command(&state, PlayerCommand::Next).await
 }
 
 async fn post_previous(State(state): State<Arc<AppState>>) -> Json<CommandResponse> {
-    send_player_cmd(&state, SchedulerCommand::Previous, "Previous").await
+    run_player_command(&state, PlayerCommand::Previous).await
 }
 
 async fn post_seek(
     State(state): State<Arc<AppState>>,
     Json(body): Json<SeekBody>,
 ) -> Json<CommandResponse> {
-    send_player_cmd(
-        &state,
-        SchedulerCommand::SeekTo { position_ms: body.position_ms },
-        "Seek",
-    )
-    .await
+    let position = Duration::from_millis(body.position_ms);
+    run_player_command(&state, PlayerCommand::SeekTo(position)).await
 }

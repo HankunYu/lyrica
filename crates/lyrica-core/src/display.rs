@@ -4,7 +4,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::lyrics::Lyrics;
-use super::player::{PlaybackStatus, Track};
+use super::player::{PlaybackStatus, PlayerCommand, Track};
 
 /// State snapshot sent to display backends.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,7 +34,7 @@ impl Default for DisplayState {
 }
 
 /// Commands that can be sent to the scheduler from display backends / API.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum SchedulerCommand {
     /// Re-search lyrics for the current track (ignore cache).
     ResearchCurrent,
@@ -48,20 +48,11 @@ pub enum SchedulerCommand {
     AdjustOffset { delta_ms: i64 },
     /// Set lyrics offset to an absolute value in milliseconds.
     SetOffset { offset_ms: i64 },
-    /// Toggle play/pause.
-    PlayPause,
-    /// Start playback.
-    Play,
-    /// Pause playback.
-    Pause,
-    /// Stop playback.
-    Stop,
-    /// Skip to the next track.
-    Next,
-    /// Skip to the previous track.
-    Previous,
-    /// Seek to an absolute position in milliseconds.
-    SeekTo { position_ms: u64 },
+    /// Control the music player. The outcome is reported through `reply`.
+    Player {
+        command: PlayerCommand,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    },
 }
 
 /// Trait for display backends (GTK, TUI, HTTP API).
